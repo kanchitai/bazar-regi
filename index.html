@@ -228,6 +228,8 @@
   .kt-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px;}
   .kt-head .num{font-weight:900;font-size:24px;color:var(--navy);}
   .kt-head .time{font-size:14px;color:var(--muted);font-weight:500;}
+  .kt-time{font-size:14px;color:var(--muted);margin:-4px 0 10px;font-weight:700;}
+  .kt-time b{font-size:20px;color:var(--navy);}
   .kt-banner{
     display:inline-block;padding:5px 12px;border-radius:5px;font-size:13px;font-weight:900;
     margin-bottom:10px;letter-spacing:.03em;
@@ -268,6 +270,15 @@
   .modal-head button{background:var(--cream-2);width:30px;height:30px;border-radius:50%;font-size:14px;color:var(--navy);}
   .msec{margin-bottom:20px;}
   .msec h4{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:0 0 10px;font-weight:700;}
+  .mcard{background:#fff;border-radius:8px;padding:8px;margin-bottom:8px;box-shadow:0 1px 0 var(--line);}
+  .mcard .medit-row{margin-bottom:6px;}
+  .mcard .medit-row:last-child{margin-bottom:0;}
+  .mcard .medit-row input.grp{background:#FBF5E8;font-size:12.5px;}
+  .mcard button.mv{width:32px;height:32px;border-radius:6px;background:var(--cream-2);color:var(--navy);font-size:14px;flex-shrink:0;}
+  .mcard button.mv:disabled{opacity:.3;}
+  .subgroup-head{font-size:12px;font-weight:900;color:var(--navy);margin:2px 0 8px;padding:2px 10px;border-left:4px solid var(--gold);background:var(--cream-2);border-radius:0 4px 4px 0;display:inline-block;}
+  .subgroup-block{margin-bottom:14px;}
+  .clock{font-size:20px;font-weight:700;color:var(--cream);letter-spacing:.03em;white-space:nowrap;}
   .medit-row{display:flex;gap:8px;margin-bottom:8px;align-items:center;}
   .medit-row input[type=text]{flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:6px;font-size:13.5px;background:#fff;}
   .medit-row input[type=number]{width:80px;padding:9px 8px;border:1px solid var(--line);border-radius:6px;font-size:13.5px;background:#fff;}
@@ -302,6 +313,7 @@ let loaded = false;
 let toastMsg = null;
 let saving = false;
 let audioCtx = null;
+let sfxOut = null;
 let knownOrderIds = new Set();
 let prevOrderState = new Map();
 let ordersInitialized = false;
@@ -489,7 +501,9 @@ function logOrderToSheet(order, action){
     price: l.price,
     qty: l.qty,
     subtotal: l.price * l.qty,
-    orderTotal: order.total
+    orderTotal: order.total,
+    served: order.servedAt ? jstDateTimeLabel(order.servedAt) : '',
+    durationSec: servedSec(order) == null ? '' : servedSec(order)
   }));
   fetch(appSettings.sheetWebhookUrl, {
     method: 'POST',
@@ -502,10 +516,55 @@ function logOrderToSheet(order, action){
 // ---------------------------------------------------------------
 // Register actions
 // ---------------------------------------------------------------
+function fmtDuration(sec){
+  sec = Math.max(0, Math.round(sec));
+  return Math.floor(sec/60) + ':' + String(sec%60).padStart(2,'0');
+}
+function elapsedNow(iso){ return (Date.now() - new Date(iso).getTime())/1000; }
+function servedSec(o){
+  if(!o.servedAt) return null;
+  return Math.max(0, Math.round((new Date(o.servedAt) - new Date(o.time))/1000));
+}
+function logServedToSheet(o){
+  if(!appSettings.sheetWebhookUrl) return;
+  const sec = servedSec(o);
+  fetch(appSettings.sheetWebhookUrl, {
+    method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify({ action:'served', orderNum:o.num,
+      servedTime: o.servedAt ? jstDateTimeLabel(o.servedAt) : '',
+      durationSec: sec == null ? '' : sec,
+      spreadsheetUrl: appSettings.targetSheetUrl || undefined })
+  }).catch(()=>{});
+}
+function itemLabel(it){ return it.group ? it.name + '(' + it.group + ')' : it.name; }
+function clockText(){
+  const p = jstParts(new Date().toISOString());
+  return `${p.month}/${p.day} ${p.hour}:${p.minute}:${p.second}`;
+}
+function menuButtons(c, fn, gridCls){
+  if(!c.list.length) return `<div class="empty-menu">${escapeHtml(c.label)}の商品がありません</div>`;
+  const groups = [];
+  c.list.forEach(it=>{
+    const g = it.group || '';
+    let grp = groups.find(x=>x.name===g);
+    if(!grp){ grp = { name:g, items:[] }; groups.push(grp); }
+    grp.items.push(it);
+  });
+  const hasNamed = groups.some(g=>g.name);
+  return groups.map(g => `
+    <div class="${hasNamed?'subgroup-block':''}">
+      ${hasNamed && g.name ? `<div class="subgroup-head">${escapeHtml(g.name)}</div>` : ''}
+      <div class="item-grid ${gridCls||''}">${g.items.map(it => `
+        <button class="item-btn ${c.key}" onclick="${fn}('${c.key}', ${JSON.stringify(it).replace(/"/g,'&quot;')})">
+          <div class="nm">${escapeHtml(it.name)}</div>
+          <div class="pr mono">${yen(it.price)}</div>
+        </button>`).join('')}</div>
+    </div>`).join('');
+}
 function addToTicket(catType, item){
   const existing = ticket.find(l => l.id === item.id);
   if(existing) existing.qty += 1;
-  else ticket.push({ id:item.id, name:item.name, type:catType, price:item.price, qty:1 });
+  else ticket.push({ id:item.id, name:itemLabel(item), type:catType, price:item.price, qty:1 });
   render();
 }
 function changeQty(id, delta){
@@ -578,7 +637,7 @@ function closeEditOrder(){
 function editAddItem(catType, item){
   const existing = editingLines.find(l=>l.id===item.id);
   if(existing) existing.qty += 1;
-  else editingLines.push({ id:item.id, name:item.name, type:catType, price:item.price, qty:1 });
+  else editingLines.push({ id:item.id, name:itemLabel(item), type:catType, price:item.price, qty:1 });
   render();
 }
 function editChangeQty(id, delta){
@@ -643,15 +702,20 @@ async function markDrinkDone(orderId){
   if(!o) return;
   o.drinkStatus = 'done';
   o.items.forEach(l=>{ l.changed = false; });
+  if(o.status !== 'cancelled' && !o.servedAt) o.servedAt = new Date().toISOString();
   render();
   await persistOrders();
+  if(o.status !== 'cancelled') logServedToSheet(o);
 }
 async function undoDrinkDone(orderId){
   const o = orders.find(x=>x.id===orderId);
   if(!o) return;
   o.drinkStatus = 'pending';
+  const hadServed = !!o.servedAt;
+  delete o.servedAt;
   render();
   await persistOrders();
+  if(hadServed) logServedToSheet(o);
 }
 
 // ---------------------------------------------------------------
@@ -660,8 +724,18 @@ async function undoDrinkDone(orderId){
 function updateItemField(catKey, id, field, rawVal){
   const item = menu[catKey].find(i=>i.id===id);
   if(!item) return;
-  item[field] = field === 'price' ? (parseInt(rawVal,10) || 0) : rawVal;
+  item[field] = field === 'price' ? (parseInt(rawVal,10) || 0) : (field === 'group' ? String(rawVal).trim() : rawVal);
   persistMenu();
+  if(field === 'group') render();
+}
+function moveMenuItem(catKey, id, dir){
+  const list = menu[catKey];
+  const i = list.findIndex(x=>x.id===id);
+  const j = i + dir;
+  if(i < 0 || j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  persistMenu();
+  render();
 }
 function addMenuItem(catKey){
   menu[catKey].push({ id: uid('m'), name: '新しい商品', price: 0 });
@@ -714,7 +788,7 @@ function csvCell(val){
 
 function exportCSV(){
   if(orders.length === 0) return;
-  const rows = [['注文番号','日時','状態','商品名','分類','単価','数量','小計','注文合計']];
+  const rows = [['注文番号','日時','状態','商品名','分類','単価','数量','小計','注文合計','提供日時','所要時間(秒)']];
   orders.forEach(o=>{
     o.items.forEach(l=>{
       rows.push([
@@ -726,7 +800,9 @@ function exportCSV(){
         l.price,
         l.qty,
         l.price*l.qty,
-        o.total
+        o.total,
+        o.servedAt ? jstDateTimeLabel(o.servedAt) : '',
+        servedSec(o) == null ? '' : servedSec(o)
       ]);
     });
   });
@@ -748,7 +824,16 @@ function exportCSV(){
 // ---------------------------------------------------------------
 function unlockAudio(){
   try {
-    if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if(!audioCtx){
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      // master boost + limiter so the effects are much louder without harsh clipping
+      const g = audioCtx.createGain(); g.gain.value = 2.6;
+      const comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -10; comp.knee.value = 6; comp.ratio.value = 12;
+      comp.attack.value = 0.003; comp.release.value = 0.15;
+      g.connect(comp); comp.connect(audioCtx.destination);
+      sfxOut = g;
+    }
     else if(audioCtx.state === 'suspended') audioCtx.resume().catch(()=>{});
   } catch(e){}
 }
@@ -759,8 +844,8 @@ function playNewOrderChime(){
     const now = audioCtx.currentTime;
     // "ぴろん" - quick low-to-high two-note bell chime, louder
     const notes = [
-      { freq: 1046.5, start: 0,    dur: 0.16, peak: 0.9 },  // ぴ
-      { freq: 1568.0, start: 0.10, dur: 0.42, peak: 0.85 }  // ろん (rings out)
+      { freq: 1046.5, start: 0,    dur: 0.16, peak: 1.0 },  // ぴ
+      { freq: 1568.0, start: 0.10, dur: 0.42, peak: 1.0 }  // ろん (rings out)
     ];
     notes.forEach(n=>{
       const osc = audioCtx.createOscillator();
@@ -770,7 +855,7 @@ function playNewOrderChime(){
       gain.gain.setValueAtTime(0.0001, now+n.start);
       gain.gain.exponentialRampToValueAtTime(n.peak, now+n.start+0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, now+n.start+n.dur);
-      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.connect(gain); gain.connect(sfxOut || audioCtx.destination);
       osc.start(now+n.start); osc.stop(now+n.start+n.dur+0.02);
     });
   } catch(e){}
@@ -787,9 +872,9 @@ function playAlertChime(){
       osc.type = 'square';
       osc.frequency.setValueAtTime(420, now+offset);
       gain.gain.setValueAtTime(0.0001, now+offset);
-      gain.gain.exponentialRampToValueAtTime(0.5, now+offset+0.015);
+      gain.gain.exponentialRampToValueAtTime(0.8, now+offset+0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, now+offset+0.15);
-      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.connect(gain); gain.connect(sfxOut || audioCtx.destination);
       osc.start(now+offset); osc.stop(now+offset+0.17);
     });
   } catch(e){}
@@ -914,16 +999,11 @@ function renderRegister(){
   const total = ticketTotal();
 
   const itemsHtml = cats.map(c => {
-    const buttons = c.list.length ? c.list.map(it => `
-      <button class="item-btn ${c.key}" onclick="addToTicket('${c.key}', ${JSON.stringify(it).replace(/"/g,'&quot;')})">
-        <div class="nm">${escapeHtml(it.name)}</div>
-        <div class="pr mono">${yen(it.price)}</div>
-      </button>
-    `).join('') : `<div class="empty-menu">${escapeHtml(c.label)}の商品がありません</div>`;
+    const buttons = menuButtons(c, 'addToTicket', '');
     return `
       <div class="grid-section">
         <div class="grid-section-head"><span class="dot" style="background:${c.key==='drink'?'var(--rust)':'var(--pine)'}"></span>${c.label}</div>
-        <div class="item-grid">${buttons}</div>
+        ${buttons}
       </div>
     `;
   }).join('');
@@ -975,6 +1055,7 @@ function renderRegister(){
         <button class="iconbtn" onclick="goHome()">‹</button>
         <div><h1>レジ (PC1)</h1><div class="sub">屋台レジ</div></div>
       </div>
+      <div class="clock mono">${clockText()}</div>
       <div class="stats">
         <div class="stat"><div class="label">売上合計</div><div class="val mono">${yen(s.totalRevenue)}</div></div>
         <div class="stat"><div class="label">件数</div><div class="val mono">${s.orderCount}</div></div>
@@ -1026,16 +1107,11 @@ function renderEditOrderModal(){
     { key:'postcard', label:'レジ出し', list: menu.postcards }
   ];
   const itemButtons = cats.map(c=>{
-    const buttons = c.list.length ? c.list.map(it => `
-      <button class="item-btn ${c.key}" onclick="editAddItem('${c.key}', ${JSON.stringify(it).replace(/"/g,'&quot;')})">
-        <div class="nm">${escapeHtml(it.name)}</div>
-        <div class="pr mono">${yen(it.price)}</div>
-      </button>
-    `).join('') : `<div class="empty-menu">${escapeHtml(c.label)}の商品がありません</div>`;
+    const buttons = menuButtons(c, 'editAddItem', 'edit-grid');
     return `
       <div class="grid-section">
         <div class="grid-section-head"><span class="dot" style="background:${c.key==='drink'?'var(--rust)':'var(--pine)'}"></span>${c.label}</div>
-        <div class="item-grid edit-grid">${buttons}</div>
+        ${buttons}
       </div>
     `;
   }).join('');
@@ -1080,10 +1156,16 @@ function renderEditOrderModal(){
 function renderKitchen(){
   const pending = drinkQueue();
   const done = drinkDone();
+  const servedList = orders.filter(o=>o.servedAt && o.status!=='cancelled').map(servedSec);
+  const avgSec = servedList.length ? servedList.reduce((a,b)=>a+b,0)/servedList.length : null;
 
   function ticketBody(o, isDoneCard){
     const cancelled = o.status === 'cancelled';
     const edited = !cancelled && !!o.edited && o.items.some(l=>l.changed);
+    const sec = servedSec(o);
+    const timing = cancelled ? '' : (isDoneCard
+      ? (sec != null ? `<div class="kt-time">所要時間 <b class="mono">${fmtDuration(sec)}</b></div>` : '')
+      : `<div class="kt-time">経過 <b class="mono elapsed" data-since="${o.time}">${fmtDuration(elapsedNow(o.time))}</b></div>`);
     const displayItems = isDoneCard ? o.items.filter(l=>l.type==='drink') : o.items;
 
     const itemsHtml = displayItems.map(l => {
@@ -1108,6 +1190,7 @@ function renderKitchen(){
     return `
       <div class="kticket ${isDoneCard?'done':''} ${cancelled?'cancelled':''}">
         <div class="kt-head"><div class="num">No.${o.num}</div><div class="time mono">${timeLabel(o.time)}</div></div>
+        ${timing}
         ${banner}
         <div class="kt-items ${cancelled?'strike':''}">${itemsHtml}</div>
         ${actions}
@@ -1124,7 +1207,9 @@ function renderKitchen(){
         <button class="iconbtn" onclick="goHome()">‹</button>
         <div><h1>バー確認 (PC2)</h1><div class="sub">屋台レジ</div></div>
       </div>
+      <div class="clock mono">${clockText()}</div>
       <div class="stats">
+        <div class="stat"><div class="label">平均提供時間</div><div class="val mono">${avgSec==null ? '-' : fmtDuration(avgSec)}</div></div>
         <div class="stat"><div class="label">待ち件数</div><div class="val mono">${pending.length}</div></div>
         <button class="helpbtn" onclick="showHelp=true; render();" title="使い方・Q&A">Q&amp;A</button>
       </div>
@@ -1144,11 +1229,19 @@ function renderKitchen(){
 
 function renderSettings(){
   function editRows(catKey, list){
-    return list.map(it => `
-      <div class="medit-row">
-        <input type="text" value="${escapeAttr(it.name)}" onchange="updateItemField('${catKey}','${it.id}','name', this.value)">
-        <input type="number" value="${it.price}" onchange="updateItemField('${catKey}','${it.id}','price', this.value)">
-        <button class="del" onclick="removeMenuItem('${catKey}','${it.id}')">×</button>
+    const groupNames = [...new Set(list.map(x=>x.group).filter(Boolean))];
+    return `<datalist id="grp-${catKey}">${groupNames.map(g=>`<option value="${escapeAttr(g)}">`).join('')}</datalist>` + list.map((it, i) => `
+      <div class="mcard">
+        <div class="medit-row">
+          <input type="text" value="${escapeAttr(it.name)}" onchange="updateItemField('${catKey}','${it.id}','name', this.value)">
+          <input type="number" value="${it.price}" onchange="updateItemField('${catKey}','${it.id}','price', this.value)">
+          <button class="del" onclick="removeMenuItem('${catKey}','${it.id}')">×</button>
+        </div>
+        <div class="medit-row">
+          <input type="text" class="grp" list="grp-${catKey}" placeholder="グループ名(例: HOT / ICE)" value="${escapeAttr(it.group||'')}" onchange="updateItemField('${catKey}','${it.id}','group', this.value)">
+          <button class="mv" ${i===0?'disabled':''} onclick="moveMenuItem('${catKey}','${it.id}',-1)">↑</button>
+          <button class="mv" ${i===list.length-1?'disabled':''} onclick="moveMenuItem('${catKey}','${it.id}',1)">↓</button>
+        </div>
       </div>
     `).join('');
   }
@@ -1201,6 +1294,7 @@ function escapeAttr(s){ return String(s).replace(/"/g,'&quot;'); }
 // Boot
 // ---------------------------------------------------------------
 render(); // show loading state immediately
+setInterval(()=>{ document.querySelectorAll('.clock').forEach(el=>{ el.textContent = clockText(); }); document.querySelectorAll('.elapsed').forEach(el=>{ el.textContent = fmtDuration(elapsedNow(el.dataset.since)); }); }, 1000);
 initFirebase();
 </script>
 </body>
