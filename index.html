@@ -276,6 +276,13 @@
   .mcard .medit-row input.grp{background:#FBF5E8;font-size:12.5px;}
   .mcard button.mv{width:32px;height:32px;border-radius:6px;background:var(--cream-2);color:var(--navy);font-size:14px;flex-shrink:0;}
   .mcard button.mv:disabled{opacity:.3;}
+  .item-btn .stk{font-size:11.5px;font-weight:700;color:var(--muted);}
+  .item-btn .stk.low{color:var(--rust);}
+  .item-btn .stk.out{color:#fff;background:var(--danger);padding:1px 9px;border-radius:10px;}
+  .item-btn:disabled{opacity:.5;box-shadow:none;cursor:not-allowed;}
+  .summary h3.second{margin-top:16px;}
+  .summary-sub{font-size:11.5px;color:#C5DACD;padding:0 0 7px;}
+  .summary-sub.warn{color:#FFD9A0;font-weight:700;}
   .subgroup-head{font-size:12px;font-weight:900;color:var(--navy);margin:2px 0 8px;padding:2px 10px;border-left:4px solid var(--gold);background:var(--cream-2);border-radius:0 4px 4px 0;display:inline-block;}
   .subgroup-block{margin-bottom:14px;}
   .clock{font-size:20px;font-weight:700;color:var(--cream);letter-spacing:.03em;white-space:nowrap;}
@@ -370,7 +377,7 @@ const firebaseConfig = {
   measurementId: "G-6P8FHVBRBE"
 };
 
-let fsDoc = null, fsSetDoc = null, fsOnSnapshot = null;
+let fsDoc = null, fsSetDoc = null, fsOnSnapshot = null, fsRunTransaction = null, fsDb = null;
 let menuDocRef = null, ordersDocRef = null, settingsDocRef = null;
 let menuLoaded = false, ordersLoaded = false;
 let connectionError = false;
@@ -386,11 +393,11 @@ function checkLoaded(){
 async function initFirebase(){
   try {
     const { initializeApp } = await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js");
-    const { getFirestore, doc, setDoc, onSnapshot } =
+    const { getFirestore, doc, setDoc, onSnapshot, runTransaction } =
       await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js");
     const app = initializeApp(firebaseConfig);
     const dbFs = getFirestore(app);
-    fsDoc = doc; fsSetDoc = setDoc; fsOnSnapshot = onSnapshot;
+    fsDoc = doc; fsSetDoc = setDoc; fsOnSnapshot = onSnapshot; fsRunTransaction = runTransaction; fsDb = dbFs;
     menuDocRef = fsDoc(dbFs, 'stall', 'menu');
     ordersDocRef = fsDoc(dbFs, 'stall', 'orders');
     settingsDocRef = fsDoc(dbFs, 'stall', 'settings');
@@ -460,10 +467,30 @@ async function persistMenu(){
   catch(e){ flash('メニューの保存に失敗しました(通信を確認してください)'); }
 }
 
-async function persistOrders(){
-  if(!fsSetDoc || !ordersDocRef) return;
-  try { await fsSetDoc(ordersDocRef, { value: JSON.stringify(orders) }); }
-  catch(e){ flash('保存に失敗しました(通信を確認してください)'); }
+function nextOrderNum(list){ return list.reduce((m,o)=>Math.max(m, o.num||0), 0) + 1; }
+
+// All changes to orders go through here. It reads the LATEST orders from the server inside a
+// transaction, applies fn(list), and writes back atomically, so two PCs can never overwrite each
+// other's changes (the cause of lost / duplicated order numbers).
+// fn returns the new list, or null to abort without writing. fn may run more than once (retries).
+async function mutateOrders(fn){
+  if(!fsRunTransaction || !ordersDocRef){ flash('未接続のため保存できません'); return { ok:false }; }
+  try {
+    const result = await fsRunTransaction(fsDb, async (tx) => {
+      const snap = await tx.get(ordersDocRef);
+      const d = snap.data();
+      const cur = d && d.value ? JSON.parse(d.value) : [];
+      const next = fn(cur);
+      if(!next) return { changed:false, list:cur };
+      tx.set(ordersDocRef, { value: JSON.stringify(next) });
+      return { changed:true, list:next };
+    });
+    orders = result.list;
+    return { ok:true, changed:result.changed, list:result.list };
+  } catch(e){
+    flash('保存に失敗しました(通信を確認してください)');
+    return { ok:false };
+  }
 }
 
 async function persistSettings(){
@@ -495,6 +522,7 @@ function logOrderToSheet(order, action){
   if(!appSettings.sheetWebhookUrl) return;
   const rows = (action === 'cancel') ? [] : order.items.filter(l=>l.qty>0).map(l => ({
     orderNum: order.num,
+    orderId: order.id,
     time: jstDateTimeLabel(order.time),
     name: l.name,
     type: l.type === 'drink' ? 'ドリンク' : 'ポストカード',
@@ -509,7 +537,7 @@ function logOrderToSheet(order, action){
     method: 'POST',
     mode: 'no-cors', // Apps Script web apps don't return CORS headers; response is opaque and ignored.
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ action, orderNum: order.num, rows, spreadsheetUrl: appSettings.targetSheetUrl || undefined })
+    body: JSON.stringify({ action, orderNum: order.num, orderId: order.id, rows, spreadsheetUrl: appSettings.targetSheetUrl || undefined })
   }).catch(()=>{ /* silent - never block checkout on backup logging failure */ });
 }
 
@@ -525,16 +553,74 @@ function servedSec(o){
   if(!o.servedAt) return null;
   return Math.max(0, Math.round((new Date(o.servedAt) - new Date(o.time))/1000));
 }
+function sheetRows(order){
+  return order.items.filter(l=>l.qty>0).map(l => ({
+    orderNum: order.num,
+    orderId: order.id,
+    time: jstDateTimeLabel(order.time),
+    name: l.name,
+    type: l.type === 'drink' ? 'ドリンク' : 'ポストカード',
+    price: l.price,
+    qty: l.qty,
+    subtotal: l.price * l.qty,
+    orderTotal: order.total,
+    served: order.servedAt ? jstDateTimeLabel(order.servedAt) : '',
+    durationSec: servedSec(order) == null ? '' : servedSec(order)
+  }));
+}
+// Rebuild the whole sheet from the app's own data (the source of truth). Fixes ghost/missing rows.
+function resyncSheet(){
+  if(!appSettings.sheetWebhookUrl){ flash('先にスプレッドシートのURLを設定してください'); return; }
+  if(!confirm('スプレッドシートの「注文ログ」を、いまのレジのデータで作り直します。シート上の手入力は消えます。よろしいですか？')) return;
+  const rows = orders.filter(o=>o.status !== 'cancelled').sort((a,b)=>a.num-b.num).flatMap(sheetRows);
+  fetch(appSettings.sheetWebhookUrl, {
+    method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify({ action:'sync', rows, spreadsheetUrl: appSettings.targetSheetUrl || undefined })
+  }).then(()=>flash('送信しました。数十秒後にシートを確認してください'))
+    .catch(()=>flash('送信に失敗しました'));
+}
 function logServedToSheet(o){
   if(!appSettings.sheetWebhookUrl) return;
   const sec = servedSec(o);
   fetch(appSettings.sheetWebhookUrl, {
     method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ action:'served', orderNum:o.num,
+    body: JSON.stringify({ action:'served', orderNum:o.num, orderId:o.id, rows: sheetRows(o),
       servedTime: o.servedAt ? jstDateTimeLabel(o.servedAt) : '',
       durationSec: sec == null ? '' : sec,
       spreadsheetUrl: appSettings.targetSheetUrl || undefined })
   }).catch(()=>{});
+}
+function soldMap(){
+  const m = {};
+  orders.filter(o=>o.status !== 'cancelled').forEach(o=>o.items.forEach(l=>{ if(l.qty>0) m[l.id] = (m[l.id]||0) + l.qty; }));
+  return m;
+}
+// remaining count for an item with a 用意数 (null = no limit set); includes what is in the current, unconfirmed ticket
+function stockLeft(it, sold){
+  if(it.stock == null) return null;
+  const inTicket = ticket.filter(l=>l.id===it.id).reduce((s,l)=>s+l.qty,0);
+  return it.stock - ((sold||soldMap())[it.id]||0) - inTicket;
+}
+function stockSummaryHtml(){
+  const items = [...menu.drinks, ...menu.postcards].filter(it=>it.stock != null);
+  if(!items.length) return '';
+  const sold = soldMap();
+  const act = orders.filter(o=>o.status !== 'cancelled');
+  const first = act.length ? Math.min(...act.map(o=>new Date(o.time).getTime())) : null;
+  const elapsedMin = first ? (Date.now() - first)/60000 : 0;
+  const rows = items.map(it => {
+    const s = sold[it.id]||0;
+    const left = it.stock - s;
+    let sub, cls = '';
+    if(left <= 0){ sub = '売り切れ'; cls = 'warn'; }
+    else if(s < 3 || elapsedMin < 10){ sub = `残り ${left}個 ・ 売り切れ予測: データ不足`; }
+    else {
+      const eta = new Date(Date.now() + (left / (s/elapsedMin)) * 60000);
+      sub = `残り ${left}個 ・ このペースだと ${timeLabel(eta.toISOString())} 頃に売り切れ`;
+    }
+    return `<div class="summary-row"><span>${escapeHtml(itemLabel(it))}</span><b>${s} / ${it.stock}</b></div><div class="summary-sub ${cls}">${sub}</div>`;
+  }).join('');
+  return `<h3 class="second">残数・売り切れ予測</h3>${rows}<div class="summary-sub">予測は、最初の注文からの平均ペースで計算しています(販売3個以上・10分以上たってから表示)</div>`;
 }
 function itemLabel(it){ return it.group ? it.name + '(' + it.group + ')' : it.name; }
 function clockText(){
@@ -555,9 +641,10 @@ function menuButtons(c, fn, gridCls){
     <div class="${hasNamed?'subgroup-block':''}">
       ${hasNamed && g.name ? `<div class="subgroup-head">${escapeHtml(g.name)}</div>` : ''}
       <div class="item-grid ${gridCls||''}">${g.items.map(it => `
-        <button class="item-btn ${c.key}" onclick="${fn}('${c.key}', ${JSON.stringify(it).replace(/"/g,'&quot;')})">
+        <button class="item-btn ${c.key}" ${(fn==='addToTicket' && stockLeft(it)!=null && stockLeft(it)<=0) ? 'disabled' : ''} onclick="${fn}('${c.key}', ${JSON.stringify(it).replace(/"/g,'&quot;')})">
           <div class="nm">${escapeHtml(it.name)}</div>
           <div class="pr mono">${yen(it.price)}</div>
+          ${(fn==='addToTicket' && stockLeft(it)!=null) ? `<div class="stk ${stockLeft(it)<=0?'out':(stockLeft(it)<=3?'low':'')}">${stockLeft(it)<=0?'売り切れ':'残り '+stockLeft(it)}</div>` : ''}
         </button>`).join('')}</div>
     </div>`).join('');
 }
@@ -592,9 +679,8 @@ async function confirmOrder(){
   if(ticket.length === 0 || saving) return;
   saving = true;
   const hasDrink = ticket.some(l=>l.type==='drink');
-  const order = {
+  const base = {
     id: uid('ord'),
-    num: orders.length + 1,
     time: new Date().toISOString(),
     items: ticket.map(l=>({ id:l.id, name:l.name, type:l.type, price:l.price, qty:l.qty, changed:false })),
     total: ticketTotal(),
@@ -602,12 +688,13 @@ async function confirmOrder(){
     status: 'active',
     edited: false
   };
-  orders = [...orders, order];
-  await persistOrders();
-  logOrderToSheet(order, 'new');
+  let order = null;
+  const r = await mutateOrders(cur => { order = { ...base, num: nextOrderNum(cur) }; return [...cur, order]; });
+  saving = false;
+  if(!r.ok){ render(); return; }   // not saved: keep the ticket so the cashier can retry
+  logOrderToSheet(order, 'new');   // only after the order is safely stored
   ticket = [];
   receivedValue = '';
-  saving = false;
   flash('No.' + order.num + ' 会計完了');
   render();
 }
@@ -648,49 +735,64 @@ function editChangeQty(id, delta){
   render();
 }
 async function saveOrderEdit(){
-  const o = orders.find(x=>x.id===editingOrderId);
-  if(!o) return;
-  const oldQtyMap = {};
-  o.items.forEach(l=>{ oldQtyMap[l.id] = (oldQtyMap[l.id]||0) + l.qty; });
+  const editId = editingOrderId;
+  const lines = editingLines.map(l=>({ ...l }));
+  let target = null;
+  const r = await mutateOrders(cur => {
+    const o = cur.find(x=>x.id===editId);
+    if(!o || o.status === 'cancelled') return null;
+    const oldQtyMap = {};
+    o.items.forEach(l=>{ oldQtyMap[l.id] = (oldQtyMap[l.id]||0) + l.qty; });
 
-  const newItems = editingLines.map(l=>({
-    id:l.id, name:l.name, type:l.type, price:l.price, qty:l.qty,
-    changed: l.qty !== (oldQtyMap[l.id] || 0)
-  }));
-  // items that existed before with qty>0 but are gone now -> keep as a zero-qty "removed" marker for kitchen visibility
-  o.items.forEach(old=>{
-    if(old.qty > 0 && !newItems.find(n=>n.id===old.id)){
-      newItems.push({ id:old.id, name:old.name, type:old.type, price:old.price, qty:0, changed:true });
-    }
+    const newItems = lines.map(l=>({
+      id:l.id, name:l.name, type:l.type, price:l.price, qty:l.qty,
+      changed: l.qty !== (oldQtyMap[l.id] || 0)
+    }));
+    // items that existed before with qty>0 but are gone now -> keep as a zero-qty "removed" marker for kitchen visibility
+    o.items.forEach(old=>{
+      if(old.qty > 0 && !newItems.find(n=>n.id===old.id)){
+        newItems.push({ id:old.id, name:old.name, type:old.type, price:old.price, qty:0, changed:true });
+      }
+    });
+
+    const hasDrink = newItems.some(i=>i.type==='drink' && i.qty>0);
+    const drinkChanged = newItems.some(i=>i.type==='drink' && i.changed);
+    let newDrinkStatus = o.drinkStatus;
+    if(!hasDrink) newDrinkStatus = 'na';
+    else if(o.drinkStatus === 'na') newDrinkStatus = 'pending';
+    else if(o.drinkStatus === 'done' && drinkChanged) newDrinkStatus = 'pending';
+    if(newDrinkStatus === 'pending' && o.drinkStatus !== 'pending') delete o.servedAt;
+
+    o.items = newItems;
+    o.total = newItems.reduce((s,l)=> s + l.price*l.qty, 0);
+    o.drinkStatus = newDrinkStatus;
+    o.edited = true;
+    target = o;
+    return cur;
   });
-
-  const hasDrink = newItems.some(i=>i.type==='drink' && i.qty>0);
-  const drinkChanged = newItems.some(i=>i.type==='drink' && i.changed);
-  let newDrinkStatus = o.drinkStatus;
-  if(!hasDrink) newDrinkStatus = 'na';
-  else if(o.drinkStatus === 'na') newDrinkStatus = 'pending';
-  else if(o.drinkStatus === 'done' && drinkChanged) newDrinkStatus = 'pending';
-
-  o.items = newItems;
-  o.total = newItems.reduce((s,l)=> s + l.price*l.qty, 0);
-  o.drinkStatus = newDrinkStatus;
-  o.edited = true;
-
-  await persistOrders();
-  logOrderToSheet(o, 'update');
+  if(!r.ok) return;
+  if(!r.changed){ flash('この注文は変更できません(すでにキャンセルされています)'); return; }
+  logOrderToSheet(target, 'update');
   editingOrderId = null;
   editingLines = [];
-  flash('No.' + o.num + ' を変更しました');
+  flash('No.' + target.num + ' を変更しました');
   render();
 }
 async function cancelOrder(orderId){
-  const o = orders.find(x=>x.id===orderId);
-  if(!o) return;
-  if(!confirm('No.' + o.num + ' をキャンセルします。よろしいですか？')) return;
-  o.status = 'cancelled';
-  await persistOrders();
-  logOrderToSheet(o, 'cancel');
-  flash('No.' + o.num + ' をキャンセルしました');
+  const local = orders.find(x=>x.id===orderId);
+  if(!local) return;
+  if(!confirm('No.' + local.num + ' をキャンセルします。よろしいですか？')) return;
+  let target = null;
+  const r = await mutateOrders(cur => {
+    const o = cur.find(x=>x.id===orderId);
+    if(!o || o.status === 'cancelled') return null;
+    o.status = 'cancelled';
+    target = o;
+    return cur;
+  });
+  if(!r.ok) return;
+  if(r.changed) logOrderToSheet(target, 'cancel');
+  flash('No.' + local.num + ' をキャンセルしました');
   render();
 }
 
@@ -698,24 +800,33 @@ async function cancelOrder(orderId){
 // Kitchen actions
 // ---------------------------------------------------------------
 async function markDrinkDone(orderId){
-  const o = orders.find(x=>x.id===orderId);
-  if(!o) return;
-  o.drinkStatus = 'done';
-  o.items.forEach(l=>{ l.changed = false; });
-  if(o.status !== 'cancelled' && !o.servedAt) o.servedAt = new Date().toISOString();
+  const now = new Date().toISOString();
+  let target = null;
+  const r = await mutateOrders(cur => {
+    const o = cur.find(x=>x.id===orderId);
+    if(!o) return null;
+    o.drinkStatus = 'done';
+    o.items.forEach(l=>{ l.changed = false; });
+    if(o.status !== 'cancelled' && !o.servedAt) o.servedAt = now;
+    target = o;
+    return cur;
+  });
+  if(r.ok && r.changed && target && target.status !== 'cancelled') logServedToSheet(target);
   render();
-  await persistOrders();
-  if(o.status !== 'cancelled') logServedToSheet(o);
 }
 async function undoDrinkDone(orderId){
-  const o = orders.find(x=>x.id===orderId);
-  if(!o) return;
-  o.drinkStatus = 'pending';
-  const hadServed = !!o.servedAt;
-  delete o.servedAt;
+  let target = null, hadServed = false;
+  const r = await mutateOrders(cur => {
+    const o = cur.find(x=>x.id===orderId);
+    if(!o) return null;
+    o.drinkStatus = 'pending';
+    hadServed = !!o.servedAt;
+    delete o.servedAt;
+    target = o;
+    return cur;
+  });
+  if(r.ok && r.changed && target && hadServed) logServedToSheet(target);
   render();
-  await persistOrders();
-  if(hadServed) logServedToSheet(o);
 }
 
 // ---------------------------------------------------------------
@@ -724,6 +835,13 @@ async function undoDrinkDone(orderId){
 function updateItemField(catKey, id, field, rawVal){
   const item = menu[catKey].find(i=>i.id===id);
   if(!item) return;
+  if(field === 'stock'){
+    const n = parseInt(rawVal, 10);
+    if(rawVal === '' || isNaN(n)) delete item.stock; else item.stock = Math.max(0, n);
+    persistMenu();
+    render();
+    return;
+  }
   item[field] = field === 'price' ? (parseInt(rawVal,10) || 0) : (field === 'group' ? String(rawVal).trim() : rawVal);
   persistMenu();
   if(field === 'group') render();
@@ -749,8 +867,8 @@ function removeMenuItem(catKey, id){
 }
 async function resetAllData(){
   if(!confirm('本日の売上データをすべて削除します。よろしいですか？')) return;
-  orders = [];
-  await persistOrders();
+  const r = await mutateOrders(() => []);
+  if(!r.ok) return;
   showSettings = false;
   flash('売上データをリセットしました');
   render();
@@ -771,10 +889,10 @@ function salesSummary(){
   return { totalRevenue, orderCount: activeOrders.length, itemCounts, cancelledCount };
 }
 function drinkQueue(){
-  return orders.filter(o=> o.drinkStatus==='pending').sort((a,b)=> new Date(a.time)-new Date(b.time));
+  return orders.filter(o=> o.drinkStatus==='pending').sort((a,b)=> (a.num-b.num) || (new Date(a.time)-new Date(b.time)));
 }
 function drinkDone(){
-  return orders.filter(o=>o.drinkStatus==='done').sort((a,b)=> new Date(b.time)-new Date(a.time)).slice(0,12);
+  return orders.filter(o=>o.drinkStatus==='done').sort((a,b)=> (b.num-a.num) || (new Date(b.time)-new Date(a.time))).slice(0,12);
 }
 function recentOrders(){
   return [...orders].sort((a,b)=> new Date(b.time)-new Date(a.time)).slice(0,20);
@@ -922,6 +1040,7 @@ const HELP_DATA = [
     ['会計を確定する前に間違えました','注文票の下の「この注文を取り消す」を押すと、入力中の注文がすべて消えます。'],
     ['会計を確定したあとに変更・キャンセルしたい','画面の下の「注文履歴」から、対象の注文の「変更」または「キャンセル」を押します。変更したら「変更を保存」を押してください。バー側には、変更は黄色、キャンセルは赤で伝わります。キャンセルした分は売上から除かれます。'],
     ['売上はどこで見られますか？','画面上部に売上合計と件数が出ています。下の「本日の内訳」で商品ごとの販売数が分かり、「CSVダウンロード」でファイルに保存できます。'],
+    ['残り数・売り切れを表示したい','⚙設定で、商品ごとの「用意数」の欄に数を入れます(空欄なら数は管理しません)。レジの商品ボタンに「残り○」が出て、0になると「売り切れ」で押せなくなります。画面下の「残数・売り切れ予測」で、売り切れそうな時刻も分かります。用意数を直すと、残りもすぐ変わります。'],
     ['商品名や値段を変えたい','右上の⚙(設定)を開き、欄を直接書き換えます。商品を消すときは×、追加するときは「＋〜を追加」を押します。すでに会計した注文の金額は変わりません。']
   ]},
   { title:'バー担当(PC2)', items:[
@@ -1069,7 +1188,7 @@ function renderRegister(){
         <div class="ticket-panel">
           <div class="ticket">
             <div class="ticket-head">
-              <div class="num">No.${orders.length+1}</div>
+              <div class="num">No.${nextOrderNum(orders)}</div>
               <div class="time mono">${timeLabel(new Date().toISOString())}</div>
             </div>
             <div class="ticket-lines">${lines}</div>
@@ -1093,6 +1212,7 @@ function renderRegister(){
       <div class="summary">
         <h3>本日の内訳${s.cancelledCount>0 ? `（キャンセル ${s.cancelledCount}件を除く）` : ''}</h3>
         ${itemCountsHtml}
+        ${stockSummaryHtml()}
         <button class="csv-btn" onclick="exportCSV()" ${orders.length===0?'disabled':''}>CSVダウンロード（${orders.length}件）</button>
       </div>
     </div>
@@ -1239,6 +1359,7 @@ function renderSettings(){
         </div>
         <div class="medit-row">
           <input type="text" class="grp" list="grp-${catKey}" placeholder="グループ名(例: HOT / ICE)" value="${escapeAttr(it.group||'')}" onchange="updateItemField('${catKey}','${it.id}','group', this.value)">
+          <input type="number" min="0" placeholder="用意数" title="用意数(空欄=数を決めない)" value="${it.stock==null ? '' : it.stock}" onchange="updateItemField('${catKey}','${it.id}','stock', this.value)">
           <button class="mv" ${i===0?'disabled':''} onclick="moveMenuItem('${catKey}','${it.id}',-1)">↑</button>
           <button class="mv" ${i===list.length-1?'disabled':''} onclick="moveMenuItem('${catKey}','${it.id}',1)">↓</button>
         </div>
@@ -1276,6 +1397,11 @@ function renderSettings(){
               onchange="updateTargetSheetUrl(this.value)">
           </div>
           <div class="modal-note">上のApps Script URLは一度設定すれば使い回せます。イベントごとに新しいスプレッドシートを使う場合は、下の欄だけ差し替えてください(そのスプレッドシートに、Apps Scriptを作成したGoogleアカウントの編集権限が必要です)。</div>
+        </div>
+        <div class="msec">
+          <h4>スプレッドシートの再同期</h4>
+          <div class="modal-note">記録が抜けた・重複したときに押すと、シートの「注文ログ」を、いまのレジのデータ(キャンセル除く)で作り直します。</div>
+          <button class="add-item-btn" style="margin-top:8px;" onclick="resyncSheet()">スプレッドシートを作り直す</button>
         </div>
         <div class="msec">
           <h4>データ</h4>
